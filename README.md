@@ -24,6 +24,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 
 	"github.com/rum-go-framework/apikey"
@@ -42,7 +43,10 @@ func (s keyStore) LookupByHash(ctx context.Context, hash [32]byte) (string, erro
 		`SELECT owner_id FROM api_keys
 		 WHERE hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`,
 		hash[:]).Scan(&ownerID)
-	return ownerID, err // sql.ErrNoRows for unknown, revoked or expired keys
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", apikey.ErrNotFound // unknown, revoked or expired key: 401
+	}
+	return ownerID, err // any other error is an outage: 500
 }
 
 // createKey returns the token to show to ownerID once. Only the hash is stored.
@@ -80,9 +84,10 @@ func routes(db *sql.DB, api http.Handler) http.Handler {
 | `Hash(token) [32]byte` | SHA-256 of the full token string. |
 | `Validate(prefix, token) error` | Checks format, prefix and checksum with no I/O. Returns an error wrapping `ErrMalformed`. It does not prove the token was issued. |
 | `NewAuthenticator(prefix, store) authn.Authenticator` | Authenticates `Authorization: Bearer <token>`. Panics if `prefix` is invalid. |
-| `Store` | `LookupByHash(ctx, hash [32]byte) (id string, err error)`. |
+| `Store` | `LookupByHash(ctx, hash [32]byte) (id string, err error)`. Returns `ErrNotFound` for unknown, revoked or expired keys. |
 | `Method` | `"apikey"`, the `authn.Subject.Method` the authenticator sets. |
-| `ErrMalformed` | Token has the wrong format, prefix or checksum. |
+| `ErrMalformed` | Token has the wrong format, prefix or checksum. Wraps `authn.ErrUnauthenticated`. |
+| `ErrNotFound` | The store does not know the key (unknown, revoked or expired). Wraps `authn.ErrUnauthenticated`. |
 
 `prefix` must match `^[a-z][a-z0-9]{0,15}$`: lowercase, no underscore (the underscore is the separator).
 
@@ -90,14 +95,14 @@ func routes(db *sql.DB, api http.Handler) http.Handler {
 
 - No `Authorization` header, another scheme, or a bearer token that does not start with `<prefix>_`: zero `authn.Subject` and a nil error, so another authenticator (for example a JWT one in `authn.AnyOf`) can try.
 - Token with the prefix but wrong length, alphabet or checksum: an error wrapping `ErrMalformed`, and the store is not consulted. The scheme name is case-insensitive.
-- Well-formed token: `Store.LookupByHash` is called with `Hash(token)`. A store error is returned wrapped as `apikey: lookup: ...`. A nil error with an empty `id` is rejected, so a buggy store cannot produce an authenticated but anonymous `Subject`.
+- Well-formed token: `Store.LookupByHash` is called with `Hash(token)`. Any store error is returned wrapped as `apikey: lookup: ...`; `errors.Is(err, ErrNotFound)` still holds. A nil error with an empty `id` is rejected with a plain error (not `ErrUnauthenticated`: it is a store bug, so it answers `500`), so a buggy store cannot produce an authenticated but anonymous `Subject`.
 - Success: `authn.Subject{Method: "apikey", ID: id}`.
 
-`authn.Middleware` answers `401` for any error from the authenticator, with no error text in the response. Note that this includes store errors such as a database outage; the module does not distinguish "unknown key" from "store unavailable" (see below).
+`authn.Middleware` answers `401` for errors wrapping `authn.ErrUnauthenticated` (`ErrMalformed`, `ErrNotFound`) and `500` for any other error, such as a database outage, with no error text in the response. A good key is therefore never reported as invalid just because the store is down.
 
 ### The Store contract
 
-`LookupByHash` must return a non-nil error for unknown, revoked and expired keys and an `id` that is not empty for valid ones. The module never sees expiry or revocation: if your store ignores them, revoked keys keep working. Make the lookup a single indexed query on the hash, as in the example.
+`LookupByHash` must return `ErrNotFound` (wrapping is fine) for unknown, revoked and expired keys, and an `id` that is not empty for valid ones. Any other error is treated as an infrastructure failure (`500`); returning one for a missing key makes clients see `500` instead of `401`. The module never sees expiry or revocation: if your store ignores them, revoked keys keep working. Make the lookup a single indexed query on the hash, as in the example.
 
 The returned `id` becomes `Subject.ID`. Return whatever your `build` function needs to load the owner or key (an owner ID, or a key ID if you want per-key scopes or audit).
 
@@ -115,7 +120,7 @@ db.Exec(`INSERT INTO api_keys (hash, owner_id) VALUES ($1, $2)`, hash[:], ownerI
 
 **Looking keys up by the raw token.** Always call `Hash` first (the authenticator does). Matching on the hash means the secret is never compared byte-by-byte against stored values, so the module needs no constant-time comparison for it; the only plain string comparison in the code is of the public checksum, which is not secret.
 
-**A store that ignores expiry and revocation.** There is no expiry or revoked flag in the module. Put both in the lookup query (or delete revoked rows), and return an error for them.
+**A store that ignores expiry and revocation.** There is no expiry or revoked flag in the module. Put both in the lookup query (or delete revoked rows), and return `ErrNotFound` for them.
 
 ```go
 // Wrong: any row with this hash is valid forever
@@ -143,7 +148,7 @@ type memStore map[[32]byte]string
 func (m memStore) LookupByHash(_ context.Context, h [32]byte) (string, error) {
 	id, ok := m[h]
 	if !ok {
-		return "", errors.New("not found")
+		return "", apikey.ErrNotFound
 	}
 	return id, nil
 }

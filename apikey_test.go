@@ -156,7 +156,7 @@ func (s fakeStore) LookupByHash(_ context.Context, h [32]byte) (string, error) {
 		return "", s.err
 	}
 	if h != s.hash {
-		return "", errors.New("not found")
+		return "", ErrNotFound
 	}
 	return s.id, nil
 }
@@ -174,19 +174,20 @@ func TestAuthenticator(t *testing.T) {
 		wantErr   error
 		wantAnyEr bool
 		wantLook  bool
+		want401   bool
 	}{
-		{"no header", "", fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, nil, false, false},
-		{"basic scheme", "Basic " + token, fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, nil, false, false},
-		{"scheme only", "Bearer", fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, nil, false, false},
-		{"foreign bearer token", "Bearer eyJhbGciOi.abc.def", fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, nil, false, false},
-		{"other prefix", "Bearer other_" + token[6:], fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, nil, false, false},
-		{"valid", "Bearer " + token, fakeStore{hash: hash, id: "dev1"}, authn.Subject{Method: Method, ID: "dev1"}, nil, false, true},
-		{"scheme case-insensitive", "bEaReR " + token, fakeStore{hash: hash, id: "dev1"}, authn.Subject{Method: Method, ID: "dev1"}, nil, false, true},
-		{"bad checksum", "Bearer " + mutated, fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, ErrMalformed, true, false},
-		{"truncated", "Bearer " + token[:20], fakeStore{hash: hash, id: "dev1"}, authn.Subject{}, ErrMalformed, true, false},
-		{"unknown key", "Bearer " + token, fakeStore{id: "dev1"}, authn.Subject{}, nil, true, true},
-		{"store error", "Bearer " + token, fakeStore{err: storeErr}, authn.Subject{}, storeErr, true, true},
-		{"empty id", "Bearer " + token, fakeStore{hash: hash, id: ""}, authn.Subject{}, nil, true, true},
+		{name: "no header", header: "", store: fakeStore{hash: hash, id: "dev1"}},
+		{name: "basic scheme", header: "Basic " + token, store: fakeStore{hash: hash, id: "dev1"}},
+		{name: "scheme only", header: "Bearer", store: fakeStore{hash: hash, id: "dev1"}},
+		{name: "foreign bearer token", header: "Bearer eyJhbGciOi.abc.def", store: fakeStore{hash: hash, id: "dev1"}},
+		{name: "other prefix", header: "Bearer other_" + token[6:], store: fakeStore{hash: hash, id: "dev1"}},
+		{name: "valid", header: "Bearer " + token, store: fakeStore{hash: hash, id: "dev1"}, want: authn.Subject{Method: Method, ID: "dev1"}, wantLook: true},
+		{name: "scheme case-insensitive", header: "bEaReR " + token, store: fakeStore{hash: hash, id: "dev1"}, want: authn.Subject{Method: Method, ID: "dev1"}, wantLook: true},
+		{name: "bad checksum", header: "Bearer " + mutated, store: fakeStore{hash: hash, id: "dev1"}, wantErr: ErrMalformed, wantAnyEr: true, want401: true},
+		{name: "truncated", header: "Bearer " + token[:20], store: fakeStore{hash: hash, id: "dev1"}, wantErr: ErrMalformed, wantAnyEr: true, want401: true},
+		{name: "unknown key", header: "Bearer " + token, store: fakeStore{id: "dev1"}, wantErr: ErrNotFound, wantAnyEr: true, wantLook: true, want401: true},
+		{name: "store error", header: "Bearer " + token, store: fakeStore{err: storeErr}, wantErr: storeErr, wantAnyEr: true, wantLook: true},
+		{name: "empty id", header: "Bearer " + token, store: fakeStore{hash: hash, id: ""}, wantAnyEr: true, wantLook: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -201,6 +202,9 @@ func TestAuthenticator(t *testing.T) {
 
 			if (err != nil) != tt.wantAnyEr {
 				t.Fatalf("err = %v, want error=%v", err, tt.wantAnyEr)
+			}
+			if err != nil && errors.Is(err, authn.ErrUnauthenticated) != tt.want401 {
+				t.Errorf("errors.Is(%v, authn.ErrUnauthenticated) = %v, want %v", err, !tt.want401, tt.want401)
 			}
 			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 				t.Errorf("err = %v, want wrapping %v", err, tt.wantErr)

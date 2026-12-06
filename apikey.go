@@ -26,8 +26,12 @@ import (
 const Method = "apikey"
 
 // ErrMalformed means the token does not have the expected format, prefix or
-// checksum.
-var ErrMalformed = errors.New("apikey: malformed token")
+// checksum. It wraps authn.ErrUnauthenticated, so authn.Middleware answers 401.
+var ErrMalformed = fmt.Errorf("apikey: malformed token: %w", authn.ErrUnauthenticated)
+
+// ErrNotFound is what a Store returns for an unknown, revoked or expired key. It
+// wraps authn.ErrUnauthenticated, so authn.Middleware answers 401.
+var ErrNotFound = fmt.Errorf("apikey: key not found: %w", authn.ErrUnauthenticated)
 
 const (
 	alphabet    = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
@@ -43,7 +47,9 @@ var prefixPattern = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
 // Store resolves a token hash to the owner of the key.
 type Store interface {
 	// LookupByHash returns the ID the key belongs to. Unknown, revoked and
-	// expired keys must be reported as an error; that policy lives in the app.
+	// expired keys must be reported as ErrNotFound (wrapping is fine); that
+	// policy lives in the app. Any other error means the store itself failed and
+	// is not a verdict on the key, so it surfaces as a 500 rather than a 401.
 	LookupByHash(ctx context.Context, hash [32]byte) (id string, err error)
 }
 
