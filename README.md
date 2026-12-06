@@ -1,11 +1,150 @@
 # apikey
 
-GitHub-style API tokens: `<prefix>_<30 random base62 chars><6 base62 CRC-32 chars>`. Only the SHA-256 of a token is stored. The prefix helps secret scanners; the checksum rejects garbage without a database lookup.
+GitHub-style API tokens for machine clients (devices, scripts, integrations), plus an [authn](https://github.com/rum-go-framework/authn) `Authenticator` for `Authorization: Bearer` requests.
 
-```go
-token, hash, err := apikey.Generate("myapp") // show token once, store hash
+A token looks like `<prefix>_<30 random base62 chars><6 base62 CRC-32 chars>`:
 
-auth := apikey.NewAuthenticator("myapp", store) // store implements LookupByHash(ctx, [32]byte) (id string, err error)
+- The prefix lets secret scanners recognise a leaked token.
+- The checksum lets the server reject typos and garbage without touching the database.
+- Only the SHA-256 of a token is stored. A slow KDF is unnecessary because the token carries ~178 bits of randomness (unlike a human password; see [password](https://github.com/rum-go-framework/password) for those).
+
+Use it for long-lived, revocable credentials. For browser users use [session](https://github.com/rum-go-framework/session); for short-lived signed tokens (JWT, OAuth) use something else. Persistence, expiry, revocation, scopes and rate limiting are yours: the module ships no storage.
+
+## Install
+
+```sh
+go get github.com/rum-go-framework/apikey
 ```
 
-The authenticator reads `Authorization: Bearer <token>`. Requests without a bearer token carrying the prefix yield a zero `authn.Subject` so another authenticator can handle them; a token with the prefix but a bad format or checksum is an error. Expiry and revocation are the store's responsibility.
+## Usage
+
+```go
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+
+	"github.com/rum-go-framework/apikey"
+	"github.com/rum-go-framework/authn"
+)
+
+const prefix = "myapp"
+
+// keyStore implements apikey.Store. The query is where expiry and revocation
+// are enforced.
+type keyStore struct{ db *sql.DB }
+
+func (s keyStore) LookupByHash(ctx context.Context, hash [32]byte) (string, error) {
+	var ownerID string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT owner_id FROM api_keys
+		 WHERE hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`,
+		hash[:]).Scan(&ownerID)
+	return ownerID, err // sql.ErrNoRows for unknown, revoked or expired keys
+}
+
+// createKey returns the token to show to ownerID once. Only the hash is stored.
+func createKey(ctx context.Context, db *sql.DB, ownerID string) (string, error) {
+	token, hash, err := apikey.Generate(prefix)
+	if err != nil {
+		return "", err
+	}
+	_, err = db.ExecContext(ctx, `INSERT INTO api_keys (hash, owner_id) VALUES ($1, $2)`, hash[:], ownerID)
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+type Caller struct{ OwnerID string }
+
+func routes(db *sql.DB, api http.Handler) http.Handler {
+	auth := apikey.NewAuthenticator(prefix, keyStore{db})
+	build := func(ctx context.Context, s authn.Subject) (Caller, error) {
+		return Caller{OwnerID: s.ID}, nil
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/api/", authn.Middleware(auth, build, true)(api))
+	return mux
+}
+```
+
+## API
+
+| Name | Description |
+|---|---|
+| `Generate(prefix) (token string, hash [32]byte, err error)` | New token and the hash to store. Fails if `prefix` is invalid or the system random source fails. |
+| `Hash(token) [32]byte` | SHA-256 of the full token string. |
+| `Validate(prefix, token) error` | Checks format, prefix and checksum with no I/O. Returns an error wrapping `ErrMalformed`. It does not prove the token was issued. |
+| `NewAuthenticator(prefix, store) authn.Authenticator` | Authenticates `Authorization: Bearer <token>`. Panics if `prefix` is invalid. |
+| `Store` | `LookupByHash(ctx, hash [32]byte) (id string, err error)`. |
+| `Method` | `"apikey"`, the `authn.Subject.Method` the authenticator sets. |
+| `ErrMalformed` | Token has the wrong format, prefix or checksum. |
+
+`prefix` must match `^[a-z][a-z0-9]{0,15}$`: lowercase, no underscore (the underscore is the separator).
+
+### Authenticator behaviour
+
+- No `Authorization` header, another scheme, or a bearer token that does not start with `<prefix>_`: zero `authn.Subject` and a nil error, so another authenticator (for example a JWT one in `authn.AnyOf`) can try.
+- Token with the prefix but wrong length, alphabet or checksum: an error wrapping `ErrMalformed`, and the store is not consulted. The scheme name is case-insensitive.
+- Well-formed token: `Store.LookupByHash` is called with `Hash(token)`. A store error is returned wrapped as `apikey: lookup: ...`. A nil error with an empty `id` is rejected, so a buggy store cannot produce an authenticated but anonymous `Subject`.
+- Success: `authn.Subject{Method: "apikey", ID: id}`.
+
+`authn.Middleware` answers `401` for any error from the authenticator, with no error text in the response. Note that this includes store errors such as a database outage; the module does not distinguish "unknown key" from "store unavailable" (see below).
+
+### The Store contract
+
+`LookupByHash` must return a non-nil error for unknown, revoked and expired keys and an `id` that is not empty for valid ones. The module never sees expiry or revocation: if your store ignores them, revoked keys keep working. Make the lookup a single indexed query on the hash, as in the example.
+
+The returned `id` becomes `Subject.ID`. Return whatever your `build` function needs to load the owner or key (an owner ID, or a key ID if you want per-key scopes or audit).
+
+## Anti-patterns
+
+**Storing or logging raw tokens.** The token is a bearer credential: anyone who reads it can use it. Keep only the hash, show the token to its owner once, and never write it to logs, error messages or analytics. The module itself never includes a token in an error.
+
+```go
+// Wrong: raw token in the database
+db.Exec(`INSERT INTO api_keys (token, owner_id) VALUES ($1, $2)`, token, ownerID)
+
+// Right: only the hash
+db.Exec(`INSERT INTO api_keys (hash, owner_id) VALUES ($1, $2)`, hash[:], ownerID)
+```
+
+**Looking keys up by the raw token.** Always call `Hash` first (the authenticator does). Matching on the hash means the secret is never compared byte-by-byte against stored values, so the module needs no constant-time comparison for it; the only plain string comparison in the code is of the public checksum, which is not secret.
+
+**A store that ignores expiry and revocation.** There is no expiry or revoked flag in the module. Put both in the lookup query (or delete revoked rows), and return an error for them.
+
+```go
+// Wrong: any row with this hash is valid forever
+`SELECT owner_id FROM api_keys WHERE hash = $1`
+
+// Right
+`SELECT owner_id FROM api_keys WHERE hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`
+```
+
+**Treating `Validate` as authentication.** A passing `Validate` means only "this looks like one of our tokens"; anyone can compute a valid checksum. Authentication requires the store lookup.
+
+**Sending tokens anywhere but the `Authorization` header.** The authenticator reads only that header. Putting tokens in URLs (query string) leaks them into access logs and referrers.
+
+**Changing the format of issued tokens.** The checksum encoding is pinned by tests so that issued tokens stay valid; do not change the prefix of a deployed key family without a migration, since `Validate` and the authenticator reject any other prefix.
+
+**Relying on the module for abuse protection.** There is no rate limiting, lockout or last-used tracking. Add rate limiting in front of the authenticator, since failed lookups reach your database.
+
+## Testing
+
+No test helpers ship with the module. Implement `Store` with a map keyed by `[32]byte` in your tests, as the module's own tests do:
+
+```go
+type memStore map[[32]byte]string
+
+func (m memStore) LookupByHash(_ context.Context, h [32]byte) (string, error) {
+	id, ok := m[h]
+	if !ok {
+		return "", errors.New("not found")
+	}
+	return id, nil
+}
+```
