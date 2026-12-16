@@ -2,4 +2,4 @@ module github.com/rum-go-framework/apikey
 
 go 1.25
 
-require github.com/rum-go-framework/authn v0.1.0
+require github.com/rum-go-framework/authn v0.2.0
